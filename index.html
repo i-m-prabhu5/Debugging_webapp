@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Debuggers' Arena — Debugging Event</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand"><span class="dot"></span> debuggers_arena</div>
+  <div class="nav-links">
+    <a href="admin.html">Admin →</a>
+  </div>
+</div>
+
+<header class="shell" style="padding-top:64px; padding-bottom:40px;">
+  <div class="badge badge-hard" style="margin-bottom:18px;">// live event</div>
+  <h1 style="font-family: var(--font-display); font-size: clamp(32px,5vw,52px); line-height:1.08; margin:0 0 16px; max-width:820px;">
+    Find the bug.<br>Fix the bug.<br><span style="color:var(--amber);">Earn the points.</span>
+  </h1>
+  <p class="muted" style="max-width: 560px; font-size:16px; margin:0 0 32px;">
+    A set of intentionally broken snippets is waiting for you. Register with your
+    name, register number, and department to start the challenge — the whole
+    contest runs on a single timer, so once you begin, keep moving.
+  </p>
+</header>
+
+<main class="shell" style="padding-bottom:80px;">
+  <div style="max-width:420px;">
+    <div class="panel">
+      <div class="panel-head"><h3>Register to begin</h3></div>
+      <div class="panel-body">
+        <p class="muted" style="font-size:13.5px; margin-top:0;">Already registered? Enter the same register number — you'll pick up your existing score and remaining time.</p>
+        <form id="registerForm">
+          <div class="field">
+            <label for="regName">Name</label>
+            <input id="regName" type="text" placeholder="Ada Lovelace" required>
+          </div>
+          <div class="field">
+            <label for="regNumber">Register Number</label>
+            <input id="regNumber" type="text" placeholder="e.g. 21CS045" required>
+          </div>
+          <div class="field">
+            <label for="regDept">Department</label>
+            <input id="regDept" type="text" placeholder="e.g. Computer Science" required>
+          </div>
+          <button class="btn btn-primary btn-block" type="submit" id="regBtn">Start challenge</button>
+        </form>
+      </div>
+    </div>
+  </div>
+</main>
+
+<div class="statusbar">
+  <span><span class="dot" style="width:8px;height:8px;border-radius:50%;background:var(--green);display:inline-block;"></span> API <span id="apiStatus">checking…</span></span>
+  <span>debuggers_arena <span class="sep">·</span> v1.0</span>
+</div>
+
+<script src="config.js"></script>
+<script src="api.js"></script>
+<script>
+  document.getElementById("apiStatus").textContent = Api.configured() ? "connected" : "not configured";
+  document.getElementById("apiStatus").style.color = Api.configured() ? "var(--green)" : "var(--red)";
+
+  document.getElementById("registerForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = document.getElementById("regBtn");
+    const name = document.getElementById("regName").value.trim();
+    const registerNumber = document.getElementById("regNumber").value.trim();
+    const department = document.getElementById("regDept").value.trim();
+    btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>';
+    try {
+      const data = await Api.call("register", { name, registerNumber, department });
+      Session.save({
+        name: data.user.name,
+        registerNumber: data.user.registerNumber,
+        department: data.user.department,
+        score: data.user.score || 0
+      });
+      toast("Welcome, " + name + "!", "ok");
+      window.location.href = "questions.html";
+    } catch(err){
+      toast(err.message, "err");
+      btn.disabled = false; btn.textContent = "Start challenge";
+    }
+  });
+</script>
+
+</body>
+</html>

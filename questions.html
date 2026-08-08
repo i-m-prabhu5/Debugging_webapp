@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Debugging Challenge — Debuggers' Arena</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/theme/dracula.min.css">
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand"><span class="dot g"></span> debuggers_arena</div>
+  <div class="nav-links">
+    <span class="muted" id="userTag">—</span>
+    <span class="badge badge-medium" id="scoreTag">0 pts</span>
+    <a href="#" id="logoutLink">Log out</a>
+  </div>
+</div>
+
+<div class="contest-timer-bar">
+  <span class="muted">Overall contest time remaining</span>
+  <span class="clock" id="contestClock">--:--</span>
+</div>
+
+<main class="shell" style="padding-top:24px; padding-bottom:80px; max-width:1080px;">
+
+  <div id="pager" style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:18px;"></div>
+
+  <div id="questionArea">
+    <div class="empty"><span class="spinner"></span> loading challenge…</div>
+  </div>
+
+  <div class="flex-between" style="margin-top:20px;">
+    <button class="btn" id="prevBtn">← Previous</button>
+    <span class="muted" id="qCounter" style="font-family:var(--font-display); font-size:13px;"></span>
+    <div id="nextArea"><button class="btn" id="nextBtn">Next →</button></div>
+  </div>
+
+</main>
+
+<div class="statusbar">
+  <span id="statusLeft">ready</span>
+  <span id="statusRight">0 / 0 attempted</span>
+</div>
+
+<script src="config.js"></script>
+<script src="api.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/python/python.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/clike/clike.min.js"></script>
+<script>
+  const user = Session.requireOrRedirect();
+  if(user){
+    document.getElementById("userTag").textContent = user.name + " (" + user.registerNumber + ")";
+  }
+  document.getElementById("logoutLink").addEventListener("click", (e) => { e.preventDefault(); Session.clear(); window.location.href = "index.html"; });
+
+  function escapeHtml(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+  function normalizeOutput(str){
+    return String(str || "").replace(/\r\n/g,"\n").split("\n").map(l => l.replace(/[ \t]+$/,"")).join("\n").replace(/\n+$/,"").trim();
+  }
+
+  /* ================= Code execution (Java / Python) =================
+     Runs through the Apps Script backend's "runCode" action rather than
+     calling a third-party execution API directly from the browser — the
+     public Piston API this used to call now requires a manually issued
+     authorization token and rejects anonymous requests. The backend
+     talks to a keyless execution provider instead. Response shape below
+     is kept the same as before so nothing else on this page changes. */
+  const Piston = {
+    async execute(language, code, stdin){
+      const result = await Api.call("runCode", { language, code, stdin: stdin || "" });
+      if(result.errored){
+        return { run: { code: 1, stdout: "", stderr: "Your code did not run successfully — check for syntax or runtime errors." } };
+      }
+      return { run: { code: 0, stdout: result.output || "", stderr: "" } };
+    }
+  };
+
+  /* ================= state ================= */
+  let ALL_QUESTIONS = [];
+  let ANSWERS = {};       // qid -> { language, code:{java,python}, output, correct, ran }
+  let currentIndex = 0;
+  let editor = null;
+  let contestDeadline = null;
+  let timerHandle = null;
+  let submitted = false;
+  let submitInFlight = false;
+
+  const ANSWERS_KEY = "debugArenaAnswers:" + user.registerNumber;
+  const INDEX_KEY = "debugArenaIndex:" + user.registerNumber;
+  const SUBMITTED_KEY = "debugArenaSubmitted:" + user.registerNumber;
+  const TEST_END_KEY = "debugArenaTestEnded:" + user.registerNumber;
+
+  function loadAnswers(){
+    try { return JSON.parse(sessionStorage.getItem(ANSWERS_KEY)) || {}; } catch(e){ return {}; }
+  }
+  function saveAnswers(){ sessionStorage.setItem(ANSWERS_KEY, JSON.stringify(ANSWERS)); }
+  function loadIndex(){ const n = Number(sessionStorage.getItem(INDEX_KEY)); return Number.isFinite(n) && n >= 0 ? n : 0; }
+  function saveIndex(i){ sessionStorage.setItem(INDEX_KEY, String(i)); }
+  function isTestEnded(){ return sessionStorage.getItem(TEST_END_KEY) === "1"; }
+  function markTestEnded(){ sessionStorage.setItem(TEST_END_KEY, "1"); }
+
+  function defaultLanguage(q){
+    const langs = (q.languages || []).map(l => l.toLowerCase());
+    return langs.includes("python") ? "python" : (langs.includes("java") ? "java" : langs[0]);
+  }
+
+  function ensureAnswer(q){
+    if(!ANSWERS[q.id]){
+      const lang = defaultLanguage(q);
+      ANSWERS[q.id] = {
+        language: lang,
+        code: { java: q.starterCode.java || "", python: q.starterCode.python || "" },
+        output: "", correct: null, ran: false
+      };
+    }
+    return ANSWERS[q.id];
+  }
+
+  /* ================= tab-switch + timer expiry both end the contest ================= */
+  document.addEventListener("visibilitychange", () => {
+    if(document.hidden && !submitted && !isTestEnded()){
+      markTestEnded();
+      autoSubmit("You switched away from this tab or minimized the window during the contest.");
+    }
+  });
+
+  async function autoSubmit(reason){
+    if(submitInFlight || submitted) return;
+    lockUI();
+    showOverlay(reason, true);
+    await doSubmit(reason);
+  }
+
+  function lockUI(){
+    document.querySelectorAll("#prevBtn,#nextBtn,#nextArea button").forEach(b => b.disabled = true);
+    if(editor) editor.setOption("readOnly", true);
+  }
+
+  function showOverlay(message, pending){
+    let overlay = document.getElementById("testEndedOverlay");
+    if(!overlay){
+      overlay = document.createElement("div");
+      overlay.id = "testEndedOverlay";
+      overlay.className = "test-ended-overlay";
+      document.body.appendChild(overlay);
+    }
+    overlay.innerHTML = `
+      <div class="test-ended-box">
+        <div class="badge badge-hard" style="margin-bottom:14px;">contest ended</div>
+        <h2 style="font-family:var(--font-display); margin:0 0 10px;">${pending ? "Submitting your contest…" : "Contest submitted"}</h2>
+        <p class="muted" style="margin:0 0 18px;" id="overlayMsg">${escapeHtml(message)}</p>
+        <div id="overlayResult"></div>
+      </div>`;
+  }
+
+  /* ================= contest timer ================= */
+  function startTimerLoop(){
+    if(timerHandle) return;
+    timerHandle = setInterval(tickContestTimer, 1000);
+    tickContestTimer();
+  }
+  function tickContestTimer(){
+    if(!contestDeadline || submitted) return;
+    const remaining = Math.max(0, Math.floor((contestDeadline - Date.now()) / 1000));
+    const h = Math.floor(remaining / 3600), m = Math.floor((remaining % 3600) / 60), s = remaining % 60;
+    const clock = document.getElementById("contestClock");
+    clock.textContent = (h > 0 ? h + ":" : "") + String(m).padStart(2,"0") + ":" + String(s).padStart(2,"0");
+    clock.classList.toggle("low", remaining <= 60);
+    if(remaining <= 0 && !submitted && !submitInFlight){
+      markTestEnded();
+      autoSubmit("Time's up — your contest was submitted automatically.");
+    }
+  }
+
+  /* ================= editor ================= */
+  function modeForLang(lang){ return lang === "java" ? "text/x-java" : "python"; }
+
+  function initEditor(){
+    editor = CodeMirror(document.getElementById("editorHost"), {
+      value: "", mode: "python", theme: "dracula",
+      lineNumbers: true, indentUnit: 4, tabSize: 4,
+      autofocus: false
+    });
+    editor.on("change", () => {
+      const q = ALL_QUESTIONS[currentIndex];
+      if(!q) return;
+      const ans = ensureAnswer(q);
+      ans.code[ans.language] = editor.getValue();
+      saveAnswers();
+    });
+  }
+
+  /* ================= rendering ================= */
+  function renderPager(){
+    const pager = document.getElementById("pager");
+    pager.innerHTML = ALL_QUESTIONS.map((q, i) => {
+      const ans = ANSWERS[q.id];
+      const cls = i === currentIndex ? "btn-primary" : "btn-ghost";
+      let style = "";
+      if(ans && ans.ran){
+        style = ans.correct ? "border-color:var(--green); color:var(--green);" : "border-color:var(--red); color:var(--red);";
+      }
+      return `<button class="btn btn-sm ${i === currentIndex ? cls : (ans && ans.ran ? '' : cls)}" data-jump="${i}" style="min-width:34px; ${style}">${ans && ans.ran ? (ans.correct ? '✓' : '✕') : i + 1}</button>`;
+    }).join("");
+    pager.querySelectorAll("[data-jump]").forEach(btn => btn.addEventListener("click", () => goTo(Number(btn.dataset.jump))));
+  }
+
+  function renderCurrentQuestion(){
+    const box = document.getElementById("questionArea");
+    if(!ALL_QUESTIONS.length){ box.innerHTML = '<div class="empty">No questions available yet.</div>'; return; }
+    const q = ALL_QUESTIONS[currentIndex];
+    const ans = ensureAnswer(q);
+
+    box.innerHTML = `
+      <div class="contest-layout">
+        <div class="panel problem-panel">
+          <div class="panel-head">
+            <h3 style="text-transform:none; color:var(--text); font-size:15px;">🐞 Debugging Challenge ${currentIndex + 1} — ${escapeHtml(q.title)}</h3>
+            <span class="badge" style="background:var(--surface-3); color:var(--text-dim);">${q.points} pts</span>
+          </div>
+          <div class="panel-body">
+            <p class="muted" style="margin-top:0;">${escapeHtml(q.description)}</p>
+            <h4>Problem Statement</h4><p>${escapeHtml(q.problemStatement || "")}</p>
+            ${q.inputFormat ? `<h4>Input Format</h4><p>${escapeHtml(q.inputFormat)}</p>` : ""}
+            ${q.outputFormat ? `<h4>Output Format</h4><p>${escapeHtml(q.outputFormat)}</p>` : ""}
+            ${q.constraints ? `<h4>Constraints</h4><p>${escapeHtml(q.constraints)}</p>` : ""}
+            <h4>Sample Input</h4><pre>${escapeHtml(q.sampleInput || "(none)")}</pre>
+            <h4>Sample Output</h4><pre>${escapeHtml(q.sampleOutput || "")}</pre>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="editor-toolbar">
+            <div class="lang-switch" id="langSwitch"></div>
+            <button class="btn btn-primary btn-sm" id="runBtn">▶ Run</button>
+          </div>
+          <div id="editorHost"></div>
+          <div class="output-panel">
+            <div class="output-head">
+              <span class="muted" style="font-size:12px;">Output</span>
+              <span class="result-tag" id="resultTag"></span>
+            </div>
+            <pre id="outputBox">Click Run to compile and execute your code.</pre>
+          </div>
+        </div>
+      </div>`;
+
+    // language switch buttons
+    const langSwitch = document.getElementById("langSwitch");
+    const supported = (q.languages || []).map(l => l.toLowerCase());
+    langSwitch.innerHTML = supported.map(l =>
+      `<button data-lang="${l}" class="${l === ans.language ? 'active' : ''}">${l === "java" ? "Java" : "Python"}</button>`
+    ).join("");
+    langSwitch.querySelectorAll("button").forEach(btn => {
+      btn.addEventListener("click", () => switchLanguage(q, btn.dataset.lang));
+    });
+
+    if(!editor) initEditor();
+    document.getElementById("editorHost").appendChild(editor.getWrapperElement());
+    editor.setOption("mode", modeForLang(ans.language));
+    editor.setValue(ans.code[ans.language] || "");
+    editor.setOption("readOnly", submitted || isTestEnded());
+    setTimeout(() => editor.refresh(), 30);
+
+    updateOutputPanel(ans);
+
+    document.getElementById("runBtn").addEventListener("click", () => runCurrent());
+
+    document.getElementById("qCounter").textContent = `Question ${currentIndex + 1} of ${ALL_QUESTIONS.length}`;
+    document.getElementById("prevBtn").disabled = currentIndex === 0 || submitted || isTestEnded();
+
+    const nextArea = document.getElementById("nextArea");
+    if(currentIndex === ALL_QUESTIONS.length - 1){
+      nextArea.innerHTML = '<button class="btn btn-primary" id="submitContestBtn">Submit Contest ✓</button>';
+      document.getElementById("submitContestBtn").addEventListener("click", handleManualSubmit);
+    } else {
+      nextArea.innerHTML = '<button class="btn" id="nextBtn">Next →</button>';
+      document.getElementById("nextBtn").addEventListener("click", () => goTo(currentIndex + 1));
+    }
+    if(submitted || isTestEnded()){
+      document.querySelectorAll("#nextArea button, #prevBtn, #runBtn").forEach(b => b.disabled = true);
+    }
+
+    renderPager();
+    updateStatusBar();
+  }
+
+  function switchLanguage(q, lang){
+    const ans = ensureAnswer(q);
+    ans.language = lang;
+    saveAnswers();
+    document.getElementById("langSwitch").querySelectorAll("button").forEach(b => b.classList.toggle("active", b.dataset.lang === lang));
+    editor.setOption("mode", modeForLang(lang));
+    editor.setValue(ans.code[lang] || "");
+    updateOutputPanel(ans);
+  }
+
+  function updateOutputPanel(ans){
+    const tag = document.getElementById("resultTag");
+    const box = document.getElementById("outputBox");
+    if(!ans.ran){
+      tag.textContent = ""; tag.className = "result-tag";
+      box.textContent = "Click Run to compile and execute your code.";
+      box.className = "";
+      return;
+    }
+    tag.textContent = ans.correct ? "✓ Correct" : "✕ Incorrect";
+    tag.className = "result-tag " + (ans.correct ? "correct" : "incorrect");
+    box.className = ans.correct ? "ok" : (ans.errored ? "err" : "");
+    box.textContent = ans.displayOutput || "";
+  }
+
+  async function runCurrent(){
+    const q = ALL_QUESTIONS[currentIndex];
+    const ans = ensureAnswer(q);
+    ans.code[ans.language] = editor.getValue();
+    saveAnswers();
+
+    const runBtn = document.getElementById("runBtn");
+    const box = document.getElementById("outputBox");
+    const tag = document.getElementById("resultTag");
+    runBtn.disabled = true; runBtn.innerHTML = '<span class="spinner"></span>';
+    box.className = ""; box.textContent = "Running…";
+    tag.textContent = ""; tag.className = "result-tag";
+
+    try {
+      const result = await Piston.execute(ans.language, ans.code[ans.language], q.sampleInput || "");
+
+      if(result.compile && result.compile.code !== 0){
+        ans.ran = true; ans.correct = false; ans.errored = true;
+        ans.output = "";
+        ans.displayOutput = "Compilation error:\n" + (result.compile.stderr || result.compile.output || "Unknown compile error");
+      } else {
+        const run = result.run || {};
+        if(run.code !== 0 && (run.stderr || "").trim()){
+          ans.ran = true; ans.correct = false; ans.errored = true;
+          ans.output = "";
+          ans.displayOutput = "Runtime error:\n" + run.stderr;
+        } else {
+          const stdout = run.stdout != null ? run.stdout : (run.output || "");
+          ans.ran = true; ans.errored = false;
+          ans.output = stdout;
+          const expected = normalizeOutput(q.sampleOutput);
+          const actual = normalizeOutput(stdout);
+          ans.correct = expected === actual;
+          ans.displayOutput = stdout || "(no output)";
+          if(!ans.correct){
+            ans.displayOutput += "\n\n--- expected ---\n" + (q.sampleOutput || "") + "\n\n--- got ---\n" + stdout;
+          }
+        }
+      }
+    } catch(err){
+      ans.ran = true; ans.correct = false; ans.errored = true;
+      ans.output = "";
+      ans.displayOutput = "Execution failed: " + err.message;
+    }
+
+    saveAnswers();
+    updateOutputPanel(ans);
+    renderPager();
+    updateStatusBar();
+    runBtn.disabled = false; runBtn.textContent = "▶ Run";
+  }
+
+  function goTo(index){
+    if(index < 0 || index >= ALL_QUESTIONS.length) return;
+    currentIndex = index;
+    saveIndex(currentIndex);
+    renderCurrentQuestion();
+  }
+  document.getElementById("prevBtn").addEventListener("click", () => goTo(currentIndex - 1));
+
+  function updateStatusBar(){
+    const attempted = Object.values(ANSWERS).filter(a => a.ran).length;
+    document.getElementById("statusRight").textContent = `${attempted} / ${ALL_QUESTIONS.length} attempted`;
+  }
+
+  /* ================= submission ================= */
+  async function handleManualSubmit(){
+    if(!confirm("Submit the contest now? You won't be able to make further changes.")) return;
+    lockUI();
+    showOverlay("Saving your answers and calculating your score…", true);
+    await doSubmit(null);
+  }
+
+  async function doSubmit(reason){
+    submitInFlight = true;
+    const answers = ALL_QUESTIONS.map(q => {
+      const ans = ensureAnswer(q);
+      return {
+        questionId: q.id,
+        language: ans.language,
+        code: ans.code[ans.language] || "",
+        output: ans.output || ""
+      };
+    });
+    try {
+      const data = await Api.call("submitContest", { registerNumber: user.registerNumber, answers });
+      submitted = true;
+      sessionStorage.setItem(SUBMITTED_KEY, "1");
+      user.score = data.score;
+      Session.save(user);
+      showOverlay(reason || "Your contest has been submitted.", false);
+      document.getElementById("overlayResult").innerHTML = `
+        <div style="display:flex; gap:24px; justify-content:center; margin-top:6px;">
+          <div><div style="font-family:var(--font-display); font-size:26px; color:var(--amber);">${data.score}</div><div class="muted" style="font-size:12px;">score</div></div>
+          <div><div style="font-family:var(--font-display); font-size:26px;">${data.correctCount}/${data.totalQuestions}</div><div class="muted" style="font-size:12px;">correct</div></div>
+        </div>`;
+    } catch(err){
+      showOverlay("Couldn't submit automatically: " + err.message + ". Please tell an event admin your register number so they can check your submission.", false);
+    } finally {
+      submitInFlight = false;
+    }
+  }
+
+  /* ================= init ================= */
+  async function init(){
+    document.getElementById("scoreTag").textContent = (user.score || 0) + " pts";
+
+    if(sessionStorage.getItem(SUBMITTED_KEY) === "1"){
+      submitted = true;
+      document.getElementById("questionArea").innerHTML = "";
+      showOverlay("You've already submitted this contest.", false);
+      return;
+    }
+    if(isTestEnded()){
+      document.getElementById("questionArea").innerHTML = "";
+      showOverlay("Your contest ended earlier in this session.", false);
+      return;
+    }
+    if(!Api.configured()){
+      document.getElementById("questionArea").innerHTML = '<div class="empty">Backend not configured yet. Set CONFIG.API_URL in config.js — see README.md.</div>';
+      return;
+    }
+
+    try {
+      const started = await Api.call("startContest", { registerNumber: user.registerNumber });
+      contestDeadline = new Date(started.contestStartTime).getTime() + started.durationMinutes * 60 * 1000;
+
+      const data = await Api.call("getQuestions");
+      ALL_QUESTIONS = data.questions || [];
+      ANSWERS = loadAnswers();
+      currentIndex = Math.min(loadIndex(), Math.max(ALL_QUESTIONS.length - 1, 0));
+
+      document.getElementById("statusLeft").textContent = ALL_QUESTIONS.length + " questions loaded";
+      renderCurrentQuestion();
+      startTimerLoop();
+    } catch(err){
+      document.getElementById("questionArea").innerHTML = '<div class="empty">Couldn\'t load the contest: ' + escapeHtml(err.message) + '</div>';
+    }
+  }
+  init();
+</script>
+</body>
+</html>
